@@ -1,0 +1,102 @@
+name: Azure Databricks CSP
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Audit reports state; Remediate enables permanent CSP controls
+        required: true
+        default: Audit
+        type: choice
+        options:
+          - Audit
+          - Remediate
+      tenant_id:
+        description: Microsoft Entra tenant ID
+        required: true
+        type: string
+      subscription_ids:
+        description: Optional comma-separated subscription IDs; blank means all accessible subscriptions
+        required: false
+        type: string
+      compliance_standards:
+        description: Comma-separated standards; remediation requires at least one (use NONE when appropriate)
+        required: false
+        type: string
+      exclusion_tag_name:
+        description: Tag used to exclude a workspace
+        required: true
+        default: DatabricksCspExclude
+        type: string
+      exclusion_tag_value:
+        description: Exclusion tag value
+        required: true
+        default: 'true'
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  govern:
+    name: ${{ inputs.mode }} Databricks CSP
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.mode == 'Remediate' && 'databricks-csp-remediation' || 'databricks-csp-audit' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate remediation inputs
+        shell: pwsh
+        run: |
+          if ('${{ inputs.mode }}' -eq 'Remediate' -and [string]::IsNullOrWhiteSpace('${{ inputs.compliance_standards }}')) {
+            throw 'Remediation requires at least one explicit compliance standard.'
+          }
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ inputs.tenant_id }}
+          allow-no-subscriptions: true
+
+      - name: Run CSP governance
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: latest
+          inlineScript: |
+            $subscriptions = @('${{ inputs.subscription_ids }}'.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object Trim)
+            $standards = @('${{ inputs.compliance_standards }}'.Split(',', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object Trim)
+            ./scripts/Invoke-DatabricksCsp.ps1 `
+              -Mode '${{ inputs.mode }}' `
+              -TenantId '${{ inputs.tenant_id }}' `
+              -SubscriptionId $subscriptions `
+              -ComplianceStandard $standards `
+              -ExclusionTagName '${{ inputs.exclusion_tag_name }}' `
+              -ExclusionTagValue '${{ inputs.exclusion_tag_value }}' `
+              -OutputDirectory '${{ github.workspace }}/artifacts'
+
+      - name: Write job summary
+        if: always() && hashFiles('artifacts/databricks-csp-report.json') != ''
+        shell: pwsh
+        run: |
+          $report = @(Get-Content artifacts/databricks-csp-report.json -Raw | ConvertFrom-Json)
+          @(
+            '## Databricks CSP report'
+            ''
+            "| Status | Count |"
+            "|---|---:|"
+          ) | Add-Content $env:GITHUB_STEP_SUMMARY
+          $report | Group-Object status | Sort-Object Name | ForEach-Object {
+            "| $($_.Name) | $($_.Count) |" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: databricks-csp-${{ inputs.mode }}-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
