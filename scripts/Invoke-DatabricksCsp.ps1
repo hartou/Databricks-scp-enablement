@@ -64,6 +64,42 @@ function ConvertFrom-ArmResponse {
     return $Response
 }
 
+function Assert-ArmSuccess {
+    param(
+        [Parameter(Mandatory)] [object] $Response,
+        [Parameter(Mandatory)] [string] $Method,
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    # Invoke-AzRestMethod returns 4xx/5xx responses instead of throwing.
+    $statusCode = Get-NestedValue -InputObject $Response -Path @('StatusCode')
+    if ($null -eq $statusCode -or [int]$statusCode -lt 400) {
+        return
+    }
+
+    $detail = ''
+    $content = Get-NestedValue -InputObject $Response -Path @('Content')
+    if ($content) {
+        try {
+            $errorBody = $content | ConvertFrom-Json -Depth 100
+            $parts = @(
+                Get-NestedValue -InputObject $errorBody -Path @('error', 'code')
+                Get-NestedValue -InputObject $errorBody -Path @('error', 'message')
+            ) | Where-Object { $_ }
+            $detail = @($parts) -join ': '
+        }
+        catch {
+            $detail = ''
+        }
+    }
+
+    $message = "$Method $Path failed with HTTP $([int]$statusCode)"
+    if ($detail) {
+        $message += ": $detail"
+    }
+    throw $message
+}
+
 function Invoke-ArmRequest {
     param(
         [Parameter(Mandatory)] [ValidateSet('GET', 'POST', 'PATCH')] [string] $Method,
@@ -79,7 +115,9 @@ function Invoke-ArmRequest {
         $parameters.Payload = $Body | ConvertTo-Json -Depth 100 -Compress
     }
 
-    ConvertFrom-ArmResponse -Response (Invoke-AzRestMethod @parameters)
+    $response = Invoke-AzRestMethod @parameters
+    Assert-ArmSuccess -Response $response -Method $Method -Path $Path
+    ConvertFrom-ArmResponse -Response $response
 }
 
 function Get-TargetSubscriptionId {
